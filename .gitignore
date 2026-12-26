@@ -1,0 +1,13 @@
+.DS_Store
+.venv/
+__pycache__/
+.env*
+local/
+*.mp4
+*.wav
+*.png
+*.jpg
+*.mp3
+*.mov
+*.m4a
+!/host.png
