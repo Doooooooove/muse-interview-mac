@@ -70,7 +70,34 @@ def transcribe(source, dest):
         json.dump(draft, f, ensure_ascii=False, indent=2)
 
 
-def render(source, config, output, music, beat):
+def two_track_mix(intro, chorus, cue, beat):
+    """Crossfade a quiet 8-second intro loop into a separate music excerpt."""
+    start = cue - beat
+    if not 0 < start < 27 or not 3.35 < beat < cue or cue >= 28.9:
+        raise ValueError("请检查高潮位置和对白结束时间")
+    if len(intro) < 8 * RATE or len(chorus) < round((30 - start) * RATE):
+        raise ValueError("前奏至少 8 秒，主段要能覆盖至成片结束")
+    t = np.arange(30 * RATE) / RATE
+    mix = np.zeros_like(t)
+    loop = intro[: 8 * RATE] * np.interp(t[: 8 * RATE], [0, 0.8, 7.2, 8], [0, 1, 1, 0])
+    for pos in range(0, round((start + 2.7) * RATE), round(7.2 * RATE)):
+        # Do not start another repeat once the current loop covers the fade.
+        if pos and (pos / RATE + 0.8) >= start + 2.7 - 1e-6:
+            break
+        n = min(len(loop), len(t) - pos)
+        mix[pos : pos + n] += loop[:n]
+    mix *= np.interp(t, [start + 0.2, start + 2.7], [0.88, 0])
+    pos = round(start * RATE)
+    gain = np.interp(
+        t[pos:],
+        [start, start + 2.7, cue - 0.65, cue + 0.45, 29.35, 30],
+        [0, 0.1, 0.11, 0.63, 0.6, 0],
+    )
+    mix[pos:] += chorus[: len(gain)] * gain / max(0.01, abs(chorus).max())
+    return mix
+
+
+def render(source, config, output, music, beat, intro=None):
     voice = audio(source)
     duration = imageio_ffmpeg.count_frames_and_secs(str(source))[1]
     smile = config["smile"]
@@ -102,16 +129,37 @@ def render(source, config, output, music, beat):
     stretch = (30 - cue) / (duration - smile)
     if stretch < 0.999:
         raise ValueError("尾段过长，请检查原片时长或缩短对白空白")
+    windows = config.get("speed_windows")
+    if windows:
+        if len(windows) != len(config["cuts"]):
+            raise ValueError("每个删减区间需要一个变速窗口")
+        filters.clear()
+        expr = "T"
+        previous = 0
+        for (l, r), (a, b) in zip(config["cuts"], windows):
+            if not previous <= a <= l < r <= b <= smile or b - a <= r - l:
+                raise ValueError("变速窗口应覆盖对应空白，比空白更长且彼此不重叠")
+            expr += f"-{r - l}*clip((T-{a})/{b - a},0,1)"
+            previous = b
+        expr += f"+{stretch - 1}*max(0,T-{smile})"
+        base = f"[0:v]setpts='({expr})/TB',fps=24"
+    else:
+        filters.append(
+            f"[0:v]trim=start={smile},setpts={stretch}*(PTS-STARTPTS),fps=24[tail]"
+        )
+        labels = "".join(f"[p{i}]" for i in range(len(parts)))
+        base = f"{labels}[tail]concat=n={len(parts) + 1}:v=1:a=0"
     filters.append(
-        f"[0:v]trim=start={smile},setpts={stretch}*(PTS-STARTPTS),fps=24[tail]"
-    )
-    labels = "".join(f"[p{i}]" for i in range(len(parts)))
-    filters.append(
-        f"{labels}[tail]concat=n={len(parts) + 1}:v=1:a=0,scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1,tpad=stop_mode=clone:stop_duration=0.25[v0]"
+        base
+        + ",scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1,tpad=stop_mode=clone:stop_duration=0.25[v0]"
     )
     mix = np.zeros(30 * RATE)
-    mix[: len(dialogue)] = dialogue * (0.8 / max(0.01, abs(dialogue).max()))
-    if music:
+    mix[: len(dialogue)] = dialogue * (0.82 / max(0.01, abs(dialogue).max()))
+    if intro:
+        if not music:
+            raise ValueError("--intro 需要同时传入 --music 和 --beat")
+        mix += two_track_mix(audio(intro), audio(music), cue, beat)
+    elif music:
         bg = audio(music)
         offset = round((beat - cue) * RATE)
         if offset < 0 or offset + len(mix) > len(bg):
@@ -199,6 +247,9 @@ if __name__ == "__main__":
     parser.add_argument("--config", type=Path, default=WORK / "edit.json")
     parser.add_argument("--out", type=Path, default=WORK / "final.mp4")
     parser.add_argument("--music", type=Path)
+    parser.add_argument(
+        "--intro", type=Path, help="已调低音量的 8 秒前奏，配合 --music 使用"
+    )
     parser.add_argument("--beat", type=float, default=22)
     opts = parser.parse_args()
     WORK.mkdir(exist_ok=True)
@@ -211,4 +262,5 @@ if __name__ == "__main__":
             opts.out,
             opts.music,
             opts.beat,
+            opts.intro,
         )
